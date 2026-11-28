@@ -1,0 +1,12 @@
+# AI Hub 원본·변환 데이터는 재배포 금지 가능성이 있어 저장소에 올리지 않음
+data/
+dataset/
+aihub/
+*.zip
+*.jpg
+*.png
+runs/
+*.pt
+*.onnx
+.env
+__pycache__/
