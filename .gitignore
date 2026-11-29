@@ -10,3 +10,16 @@ runs/
 *.onnx
 .env
 __pycache__/
+
+# 개인 작업 문서 (저장소에 올리지 않음)
+docs/ROADMAP.md
+docs/decisions.md
+docs/experiments.md
+docs/ops-log.md
+docs/security.md
+docs/lifecycle.md
+CLAUDE.md
+.venv/
+.venv/
+*.log
+dataset_*.zip
