@@ -26,7 +26,7 @@ def main():
             for f in sorted(os.listdir(img_dir)):
                 img = cv2.imread(os.path.join(img_dir, f))
                 if img is None:
-                    continue
+                    raise SystemExit(f"사진을 읽을 수 없음: {sp}/{f}")
                 h, w = img.shape[:2]
                 s = args.size / max(h, w)
                 if s < 1:

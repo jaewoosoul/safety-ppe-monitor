@@ -19,7 +19,7 @@ docs/ops-log.md
 docs/security.md
 docs/lifecycle.md
 CLAUDE.md
-.venv/
+
 .venv/
 *.log
 dataset_*.zip

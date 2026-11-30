@@ -5,7 +5,7 @@
 ## 데이터
 
 - 출처: AI Hub「공사현장 안전장비 인식 이미지」(내국인 신청, 원본 재배포 금지 가정 → 저장소에는 변환 스크립트만 포함)
-- 사용 범위: `4.공항시설 > 인천공항 제2여객터미널 증축공사(서측) > 1.안전보호구만` (라벨 86,914장 중 2만 장 샘플링)
+- 사용 범위: Validation `4.공항시설` (인천공항 제2여객터미널 증축공사 동측·서측), 사진 4,010장. 자세한 내용은 [docs/data.md](docs/data.md)
 
 | id | class | AI Hub 원본 |
 |---|---|---|
@@ -21,18 +21,15 @@
 ## 변환
 
 ```bash
-python scripts/aihub_to_yolo.py \
-  --labels ./aihub/labels/4.공항시설 \
-  --images ./aihub/images/4.공항시설 \
-  --out ./dataset --folder-filter 안전보호구만 --max-images 20000
+python scripts/aihub_to_yolo.py --labels data/raw/labels --images data/raw/images --out dataset
 ```
 
-`--images`를 빼면 라벨과 `file_list.txt`(필요한 이미지 목록), `STATS.md`(클래스 통계)만 만든다.
-미착용 등 희귀 클래스가 들어있는 이미지를 우선 샘플링하고 7:2:1로 분할한다.
+동측 사진 전체를 test로 떼고, 서측을 비슷한 화면끼리 묶어 train/val로 나눈다.
+사진 없이 라벨 통계만 볼 때는 `--images`를 빼고 `--split-mode random`을 쓴다.
 
 ## 학습
 
-`notebooks/01_train_colab.ipynb` 참고 (Ultralytics YOLO, Colab T4).
+`scripts/pack_for_colab.py`로 `dataset_960.zip`을 만든 뒤 `notebooks/01_train_colab.ipynb`를 따른다 (Ultralytics YOLO, Colab GPU).
 
 ## 라이선스 메모
 

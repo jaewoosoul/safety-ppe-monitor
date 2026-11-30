@@ -8,7 +8,7 @@
 - 이미지가 없으면(--images 생략) 라벨과 통계만 만들어요. 어떤 이미지를 받을지 고를 때 써요.
 - 폴리곤(안전벨트/안전고리)은 외곽 박스로 바꿔요.
 """
-import argparse, collections, json, os, random, re, shutil, sys
+import argparse, collections, json, os, random, re, shutil, sys, unicodedata
 
 # AI Hub 클래스 번호 -> (우리 클래스 id, 이름). 설명서(06. 산업안전 과제 ...pdf) 기준.
 CLASS_MAP = {
@@ -36,11 +36,12 @@ def to_box(a):
     return min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
 
 def iter_labels(root, folder_filter):
-    for dp, _, files in os.walk(root):
+    for dp, dirs, files in os.walk(root):
+        dirs.sort()  # 실행 환경이 달라도 같은 순서로 읽는다
         rel = decode_name(os.path.relpath(dp, root))
         if folder_filter and folder_filter not in rel:
             continue
-        for f in files:
+        for f in sorted(files):
             if f.endswith(".json"):
                 yield rel, os.path.join(dp, f)
 
@@ -52,6 +53,75 @@ def build_image_index(img_root):
                 idx[f] = os.path.join(dp, f)
     return idx
 
+def image_hash(path):
+    """화면 밝기 변화를 256비트로 요약한다(dHash). 비슷한 화면일수록 다른 비트 수가 적다."""
+    import cv2
+    im = cv2.imread(path, cv2.IMREAD_REDUCED_GRAYSCALE_8)
+    if im is None:
+        sys.exit(f"사진을 읽을 수 없음: {path}")
+    im = cv2.resize(im, (17, 16))
+    return (im[:, 1:] > im[:, :-1]).ravel()
+
+
+def make_segments(samples, gap, hashes, max_diff):
+    """번호가 가깝거나(gap 이하) 화면이 비슷한(max_diff 비트 이하) 사진을 한 묶음으로 만든다.
+
+    번호만으로는 부족하다. 번호가 8천 이상 떨어졌는데 화면이 거의 같은 사진이 실제로 있다.
+    """
+    import numpy as np
+    samples = sorted(samples, key=lambda s: s[0])
+    parent = list(range(len(samples)))
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    keys = []
+    for i, s in enumerate(samples):
+        m = re.fullmatch(r"(.+M)(\d+)", os.path.splitext(s[0])[0])
+        if not m:
+            sys.exit(f"파일명에서 촬영 그룹과 번호를 읽을 수 없음: {s[0]}")
+        keys.append((m.group(1), int(m.group(2)), i))
+    keys.sort()
+    for (g1, n1, a), (g2, n2, b) in zip(keys, keys[1:]):
+        if g1 == g2 and n2 - n1 <= gap:
+            parent[find(a)] = find(b)
+    m = np.array([hashes[s[0]] for s in samples])
+    for i in range(len(samples)):
+        for j in np.flatnonzero((m[i + 1:] != m[i]).sum(1) <= max_diff):
+            parent[find(i)] = find(i + 1 + int(j))
+    out = collections.defaultdict(list)
+    for i, s in enumerate(samples):
+        out[find(i)].append(s)
+    return list(out.values())
+
+
+def split_segments(segments, ratios, n_classes):
+    """구간을 통째로 배정하면서 사진 수와 클래스별 박스 수가 목표 비율에 가깝도록 고른다."""
+    def vec(seg):
+        v = [len(seg)] + [0] * n_classes
+        for _, lines, _ in seg:
+            for l in lines:
+                v[1 + int(l.split()[0])] += 1
+        return v
+    vecs = [vec(s) for s in segments]
+    total = [max(1, sum(c)) for c in zip(*vecs)]
+    # 희귀 클래스를 많이 담은 구간부터 배정해야 나중에 맞추기 쉽다
+    order = list(range(len(segments)))
+    random.shuffle(order)
+    order.sort(key=lambda i: -max(v / t for v, t in zip(vecs[i], total)))
+    cur = [[0] * len(total) for _ in ratios]
+    out = [[] for _ in ratios]
+    def cost(k, v):
+        return sum((((c + x) / t - ratios[k]) ** 2 - (c / t - ratios[k]) ** 2) / ratios[k]
+                   for c, x, t in zip(cur[k], v, total))
+    for i in order:
+        k = min(range(len(ratios)), key=lambda k: cost(k, vecs[i]))
+        out[k].extend(segments[i])
+        cur[k] = [c + x for c, x in zip(cur[k], vecs[i])]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--labels", required=True)
@@ -61,9 +131,20 @@ def main():
     ap.add_argument("--max-images", type=int, default=0, help="0이면 전부")
     ap.add_argument("--min-box", type=int, default=8, help="이보다 작은 박스(px)는 버림")
     ap.add_argument("--with-shoes", action="store_true")
-    ap.add_argument("--split", default="0.7,0.2,0.1")
+    ap.add_argument("--split", default="0.7,0.2,0.1", help="random 모드의 train,val,test 비율")
+    ap.add_argument("--split-mode", choices=["site", "random"], default="site",
+                    help="site: --test-site 폴더 전체를 test로 분리(--images 필요) / random: 사진 단위 무작위")
+    ap.add_argument("--test-site", default="동측", help="site 모드에서 test로 쓸 폴더 이름의 일부")
+    ap.add_argument("--val-ratio", type=float, default=0.2, help="site 모드에서 test를 뺀 나머지 중 val 비율")
+    ap.add_argument("--gap", type=int, default=100, help="site 모드: 번호 차이가 이 이하면 같은 묶음")
+    ap.add_argument("--max-diff", type=int, default=50, help="site 모드: 화면 차이가 256비트 중 이 이하면 같은 묶음")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+
+    if args.split_mode == "site" and not args.images:
+        sys.exit("site 분할은 사진이 필요함. 라벨 통계만 볼 때는 --split-mode random 을 쓸 것")
+    if os.path.isdir(os.path.join(args.out, "labels")):
+        sys.exit(f"{args.out} 에 이전 변환 결과가 있음. 섞이지 않게 옮기거나 다른 --out 을 쓸 것")
 
     cmap = dict(CLASS_MAP)
     if args.with_shoes:
@@ -72,6 +153,7 @@ def main():
 
     img_idx = build_image_index(args.images) if args.images else None
     stats = collections.Counter()
+    site_of = {}  # 파일명 -> 라벨 폴더 경로
     samples = []  # (filename, yolo_lines, classes_in_image)
     for rel, path in iter_labels(args.labels, args.folder_filter):
         stats["json_total"] += 1
@@ -99,7 +181,7 @@ def main():
             cls_set.add(cid)
         if not lines:
             stats["no_target_class"] += 1; continue
-        samples.append((fn, lines, cls_set))
+        samples.append((fn, lines, cls_set)); site_of.setdefault(fn, unicodedata.normalize("NFC", rel))
 
     # 중복 파일명 제거 (같은 이미지가 여러 폴더에 있는 경우)
     seen, uniq = set(), []
@@ -120,8 +202,19 @@ def main():
     random.shuffle(samples)
 
     r = [float(x) for x in args.split.split(",")]
-    n = len(samples); n_tr = int(n * r[0]); n_va = int(n * r[1])
-    splits = {"train": samples[:n_tr], "val": samples[n_tr:n_tr + n_va], "test": samples[n_tr + n_va:]}
+    if args.split_mode == "site":
+        test = [s for s in samples if args.test_site in site_of[s[0]]]
+        rest = [s for s in samples if args.test_site not in site_of[s[0]]]
+        if not test or not rest:
+            sys.exit(f"--test-site '{args.test_site}' 로 나눌 수 없음 (test {len(test)}장, 나머지 {len(rest)}장)")
+        hashes = {s[0]: image_hash(img_idx[s[0]]) for s in rest}
+        segments = make_segments(rest, args.gap, hashes, args.max_diff)
+        stats["segments_train_val"] = len(segments)
+        tr, va = split_segments(segments, [1 - args.val_ratio, args.val_ratio], len(names))
+        splits = {"train": tr, "val": va, "test": test}
+    else:
+        n = len(samples); n_tr = int(n * r[0]); n_va = int(n * r[1])
+        splits = {"train": samples[:n_tr], "val": samples[n_tr:n_tr + n_va], "test": samples[n_tr + n_va:]}
 
     table = collections.defaultdict(collections.Counter)
     for sp, items in splits.items():
